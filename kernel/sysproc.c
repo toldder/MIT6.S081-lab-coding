@@ -6,6 +6,36 @@
 #include "memlayout.h"
 #include "spinlock.h"
 #include "proc.h"
+#include "sysinfo.h"
+
+uint64
+sys_trace(void)
+{
+  int mask;
+  if(argint(0,&mask)<0)
+      return -1;
+  myproc()->syscall_trace=mask;
+  return 0;
+}
+
+
+uint64
+sys_sysinfo(void)
+{
+  // 从用户态读入一个指针，作为存放sysinfo结构的缓冲区
+  uint64 addr;
+  if (argaddr(0, &addr) < 0) return -1;
+
+  // 填写sysinfo结构体
+  struct sysinfo sinfo;
+
+  sinfo.freemem = count_free_mem(); // 空闲内存数量
+  sinfo.nproc = count_process(); //state字段不为unused的字段，即存在的进程数量
+
+  // 将该结构体拷贝到用户态
+  if (copyout(myproc()->pagetable, addr, (char*)&sinfo, sizeof(sinfo)) < 0) return -1; //拷贝失败
+  return 0; // 拷贝成功
+}
 
 uint64
 sys_exit(void)

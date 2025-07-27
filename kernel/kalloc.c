@@ -80,3 +80,21 @@ kalloc(void)
     memset((char*)r, 5, PGSIZE); // fill with junk
   return (void*)r;
 }
+
+uint64 count_free_mem(void)
+{
+  acquire(&kmem.lock); //防止竞态条件出现
+
+  // 空闲内存字节数=空闲页数*页大小
+  uint64 mem_bytes = 0;
+  struct run* r = kmem.freelist; // 链表的起始结点
+
+  while (r)
+  {
+    mem_bytes += PGSIZE;
+    r = r->next; //下一个页表
+  }
+
+  release(&kmem.lock); // 释放锁
+  return mem_bytes;
+}
