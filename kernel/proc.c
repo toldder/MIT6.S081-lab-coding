@@ -10,14 +10,14 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
-struct proc *initproc;
+struct proc* initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
 
 extern void forkret(void);
-static void wakeup1(struct proc *chan);
-static void freeproc(struct proc *p);
+static void wakeup1(struct proc* chan);
+static void freeproc(struct proc* p);
 
 extern char trampoline[]; // trampoline.S
 
@@ -25,23 +25,27 @@ extern char trampoline[]; // trampoline.S
 void
 procinit(void)
 {
-  struct proc *p;
-  
-  initlock(&pid_lock, "nextpid");
-  for(p = proc; p < &proc[NPROC]; p++) {
-      initlock(&p->lock, "proc");
+  struct proc* p;
 
-      // Allocate a page for the process's kernel stack.
-      // Map it high in memory, followed by an invalid
-      // guard page.
-      char *pa = kalloc();
-      if(pa == 0)
-        panic("kalloc");
-      uint64 va = KSTACK((int) (p - proc));
-      kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
-      p->kstack = va;
+  initlock(&pid_lock, "nextpid");
+  for (p = proc; p < &proc[NPROC]; p++) {
+    initlock(&p->lock, "proc");
+
+    // 删除为所有进程预分配内核栈的代码，变为创建进程的时候再创建内核栈
+    // Allocate a page for the process's kernel stack.
+    // Map it high in memory, followed by an invalid
+    // guard page.
+    /**
+     * old code
+     */
+     // char *pa = kalloc();
+     // if(pa == 0)
+     //   panic("kalloc");
+     // uint64 va = KSTACK((int) (p - proc));
+     // kvmmap(va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+     // p->kstack = va;
   }
-  kvminithart();
+  kvminithart();// kernel virtual memory initialize hardthread
 }
 
 // Must be called with interrupts disabled,
@@ -57,18 +61,18 @@ cpuid()
 // Return this CPU's cpu struct.
 // Interrupts must be disabled.
 struct cpu*
-mycpu(void) {
+  mycpu(void) {
   int id = cpuid();
-  struct cpu *c = &cpus[id];
+  struct cpu* c = &cpus[id];
   return c;
 }
 
 // Return the current struct proc *, or zero if none.
 struct proc*
-myproc(void) {
+  myproc(void) {
   push_off();
-  struct cpu *c = mycpu();
-  struct proc *p = c->proc;
+  struct cpu* c = mycpu();
+  struct proc* p = c->proc;
   pop_off();
   return p;
 }
@@ -76,7 +80,7 @@ myproc(void) {
 int
 allocpid() {
   int pid;
-  
+
   acquire(&pid_lock);
   pid = nextpid;
   nextpid = nextpid + 1;
@@ -92,13 +96,14 @@ allocpid() {
 static struct proc*
 allocproc(void)
 {
-  struct proc *p;
+  struct proc* p;
 
-  for(p = proc; p < &proc[NPROC]; p++) {
+  for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if(p->state == UNUSED) {
+    if (p->state == UNUSED) {
       goto found;
-    } else {
+    }
+    else {
       release(&p->lock);
     }
   }
@@ -108,18 +113,29 @@ found:
   p->pid = allocpid();
 
   // Allocate a trapframe page.
-  if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+  if ((p->trapframe = (struct trapframe*)kalloc()) == 0) {
     release(&p->lock);
     return 0;
   }
 
   // An empty user page table.
   p->pagetable = proc_pagetable(p);
-  if(p->pagetable == 0){
+  if (p->pagetable == 0) {
     freeproc(p);
     release(&p->lock);
     return 0;
   }
+
+  // 为新进程建立独立的内核页表，并将内核所需要的各种映射添加到新页表上
+  p->kernelPage = kvminit_newpgtbl();
+
+  // 分配物理页，作为新进程的内核栈使用
+  char* pa = kalloc();
+  if (pa == 0) panic("kalloc");
+  uint64 va = KSTACK((int)0); //将内核栈映射到固定的逻辑为止上
+
+  kvmmap(p->kernelPage, va, (uint64)pa, PGSIZE, PTE_R | PTE_W);
+  p->kstack = va; //记录内核栈的逻辑地址，其实已经是固定的了，依然这样记录是为了避免需要修改其他部分xv6代码
 
   // Set up new context to start executing at forkret,
   // which returns to user space.
@@ -134,12 +150,12 @@ found:
 // including user pages.
 // p->lock must be held.
 static void
-freeproc(struct proc *p)
+freeproc(struct proc* p)
 {
-  if(p->trapframe)
+  if (p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
-  if(p->pagetable)
+  if (p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
   p->pagetable = 0;
   p->sz = 0;
@@ -149,34 +165,43 @@ freeproc(struct proc *p)
   p->chan = 0;
   p->killed = 0;
   p->xstate = 0;
+  // 释放进程的内核栈
+
+  void* kstack_pa = (void*)kvmpa(p->kernelPage, p->kstack);
+  kfree(kstack_pa);
+  p->kstack = 0;
+
+  // 递归释放进程独享的页表，释放页表本身所占的空间，但不释放页表指向的物理页
+  kvm_free_kernelpgtbl(p->kernelPage);
+  p->kernelPage = 0;
   p->state = UNUSED;
 }
 
 // Create a user page table for a given process,
 // with no user memory, but with trampoline pages.
 pagetable_t
-proc_pagetable(struct proc *p)
+proc_pagetable(struct proc* p)
 {
   pagetable_t pagetable;
 
   // An empty page table.
   pagetable = uvmcreate();
-  if(pagetable == 0)
+  if (pagetable == 0)
     return 0;
 
   // map the trampoline code (for system call return)
   // at the highest user virtual address.
   // only the supervisor uses it, on the way
   // to/from user space, so not PTE_U.
-  if(mappages(pagetable, TRAMPOLINE, PGSIZE,
-              (uint64)trampoline, PTE_R | PTE_X) < 0){
+  if (mappages(pagetable, TRAMPOLINE, PGSIZE,
+    (uint64)trampoline, PTE_R | PTE_X) < 0) {
     uvmfree(pagetable, 0);
     return 0;
   }
 
   // map the trapframe just below TRAMPOLINE, for trampoline.S.
-  if(mappages(pagetable, TRAPFRAME, PGSIZE,
-              (uint64)(p->trapframe), PTE_R | PTE_W) < 0){
+  if (mappages(pagetable, TRAPFRAME, PGSIZE,
+    (uint64)(p->trapframe), PTE_R | PTE_W) < 0) {
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
     uvmfree(pagetable, 0);
     return 0;
@@ -211,15 +236,16 @@ uchar initcode[] = {
 void
 userinit(void)
 {
-  struct proc *p;
+  struct proc* p;
 
   p = allocproc();
   initproc = p;
-  
+
   // allocate one user page and copy init's instructions
   // and data into it.
   uvminit(p->pagetable, initcode, sizeof(initcode));
   p->sz = PGSIZE;
+  kvmcopymappings(p->pagetable, p->kernelPage, 0, p->sz);
 
   // prepare for the very first "return" from kernel to user.
   p->trapframe->epc = 0;      // user program counter
@@ -239,14 +265,22 @@ int
 growproc(int n)
 {
   uint sz;
-  struct proc *p = myproc();
+  struct proc* p = myproc();
 
   sz = p->sz;
-  if(n > 0){
-    if((sz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
+  if (n > 0) {
+    uint64 newsz;
+    if ((newsz = uvmalloc(p->pagetable, sz, sz + n)) == 0) {
       return -1;
     }
-  } else if(n < 0){
+    // 内核页表中的映射同步扩大
+    if (kvmcopymappings(p->pagetable, p->kernelPage, sz, n) != 0) {
+      uvmdealloc(p->pagetable, newsz, sz);
+      return -1;
+    }
+    sz = newsz;
+  }
+  else if (n < 0) {
     sz = uvmdealloc(p->pagetable, sz, sz + n);
   }
   p->sz = sz;
@@ -259,16 +293,17 @@ int
 fork(void)
 {
   int i, pid;
-  struct proc *np;
-  struct proc *p = myproc();
+  struct proc* np;
+  struct proc* p = myproc();
 
   // Allocate process.
-  if((np = allocproc()) == 0){
+  if ((np = allocproc()) == 0) {
     return -1;
   }
 
-  // Copy user memory from parent to child.
-  if(uvmcopy(p->pagetable, np->pagetable, p->sz) < 0){
+  // Copy user memory from parent to child.调用kvmcopymappings，将新进程用户页表映射拷贝一份到新进程内核页表中
+  if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0 ||
+    kvmcopymappings(np->pagetable,np->kernelPage,0,p->sz)<0) {
     freeproc(np);
     release(&np->lock);
     return -1;
@@ -284,8 +319,8 @@ fork(void)
   np->trapframe->a0 = 0;
 
   // increment reference counts on open file descriptors.
-  for(i = 0; i < NOFILE; i++)
-    if(p->ofile[i])
+  for (i = 0; i < NOFILE; i++)
+    if (p->ofile[i])
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
@@ -303,16 +338,16 @@ fork(void)
 // Pass p's abandoned children to init.
 // Caller must hold p->lock.
 void
-reparent(struct proc *p)
+reparent(struct proc* p)
 {
-  struct proc *pp;
+  struct proc* pp;
 
-  for(pp = proc; pp < &proc[NPROC]; pp++){
+  for (pp = proc; pp < &proc[NPROC]; pp++) {
     // this code uses pp->parent without holding pp->lock.
     // acquiring the lock first could cause a deadlock
     // if pp or a child of pp were also in exit()
     // and about to try to lock p.
-    if(pp->parent == p){
+    if (pp->parent == p) {
       // pp->parent can't change between the check and the acquire()
       // because only the parent changes it, and we're the parent.
       acquire(&pp->lock);
@@ -332,15 +367,15 @@ reparent(struct proc *p)
 void
 exit(int status)
 {
-  struct proc *p = myproc();
+  struct proc* p = myproc();
 
-  if(p == initproc)
+  if (p == initproc)
     panic("init exiting");
 
   // Close all open files.
-  for(int fd = 0; fd < NOFILE; fd++){
-    if(p->ofile[fd]){
-      struct file *f = p->ofile[fd];
+  for (int fd = 0; fd < NOFILE; fd++) {
+    if (p->ofile[fd]) {
+      struct file* f = p->ofile[fd];
       fileclose(f);
       p->ofile[fd] = 0;
     }
@@ -367,9 +402,9 @@ exit(int status)
   // to a dead or wrong process; proc structs are never re-allocated
   // as anything else.
   acquire(&p->lock);
-  struct proc *original_parent = p->parent;
+  struct proc* original_parent = p->parent;
   release(&p->lock);
-  
+
   // we need the parent's lock in order to wake it up from wait().
   // the parent-then-child rule says we have to lock it first.
   acquire(&original_parent->lock);
@@ -397,31 +432,31 @@ exit(int status)
 int
 wait(uint64 addr)
 {
-  struct proc *np;
+  struct proc* np;
   int havekids, pid;
-  struct proc *p = myproc();
+  struct proc* p = myproc();
 
   // hold p->lock for the whole time to avoid lost
   // wakeups from a child's exit().
   acquire(&p->lock);
 
-  for(;;){
+  for (;;) {
     // Scan through table looking for exited children.
     havekids = 0;
-    for(np = proc; np < &proc[NPROC]; np++){
+    for (np = proc; np < &proc[NPROC]; np++) {
       // this code uses np->parent without holding np->lock.
       // acquiring the lock first would cause a deadlock,
       // since np might be an ancestor, and we already hold p->lock.
-      if(np->parent == p){
+      if (np->parent == p) {
         // np->parent can't change between the check and the acquire()
         // because only the parent changes it, and we're the parent.
         acquire(&np->lock);
         havekids = 1;
-        if(np->state == ZOMBIE){
+        if (np->state == ZOMBIE) {
           // Found one.
           pid = np->pid;
-          if(addr != 0 && copyout(p->pagetable, addr, (char *)&np->xstate,
-                                  sizeof(np->xstate)) < 0) {
+          if (addr != 0 && copyout(p->pagetable, addr, (char*)&np->xstate,
+            sizeof(np->xstate)) < 0) {
             release(&np->lock);
             release(&p->lock);
             return -1;
@@ -436,11 +471,11 @@ wait(uint64 addr)
     }
 
     // No point waiting if we don't have any children.
-    if(!havekids || p->killed){
+    if (!havekids || p->killed) {
       release(&p->lock);
       return -1;
     }
-    
+
     // Wait for a child to exit.
     sleep(p, &p->lock);  //DOC: wait-sleep
   }
@@ -456,24 +491,33 @@ wait(uint64 addr)
 void
 scheduler(void)
 {
-  struct proc *p;
-  struct cpu *c = mycpu();
-  
+  struct proc* p;
+  struct cpu* c = mycpu();
+
   c->proc = 0;
-  for(;;){
+  for (;;) {
     // Avoid deadlock by ensuring that devices can interrupt.
     intr_on();
-    
+
     int found = 0;
-    for(p = proc; p < &proc[NPROC]; p++) {
+    for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if(p->state == RUNNABLE) {
+      if (p->state == RUNNABLE) {
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
         p->state = RUNNING;
         c->proc = p;
+
+        // 切换到进程独立的内核页表
+        w_satp(MAKE_SATP(p->kernelPage));
+        sfence_vma(); //清除快表缓存
+
+        // 调度，执行进程
         swtch(&c->context, &p->context);
+
+        // 切换回全局内核页表
+        kvminithart();
 
         // Process is done running for now.
         // It should have changed its p->state before coming back.
@@ -484,7 +528,7 @@ scheduler(void)
       release(&p->lock);
     }
 #if !defined (LAB_FS)
-    if(found == 0) {
+    if (found == 0) {
       intr_on();
       asm volatile("wfi");
     }
@@ -505,15 +549,15 @@ void
 sched(void)
 {
   int intena;
-  struct proc *p = myproc();
+  struct proc* p = myproc();
 
-  if(!holding(&p->lock))
+  if (!holding(&p->lock))
     panic("sched p->lock");
-  if(mycpu()->noff != 1)
+  if (mycpu()->noff != 1)
     panic("sched locks");
-  if(p->state == RUNNING)
+  if (p->state == RUNNING)
     panic("sched running");
-  if(intr_get())
+  if (intr_get())
     panic("sched interruptible");
 
   intena = mycpu()->intena;
@@ -525,7 +569,7 @@ sched(void)
 void
 yield(void)
 {
-  struct proc *p = myproc();
+  struct proc* p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
   sched();
@@ -556,17 +600,17 @@ forkret(void)
 // Atomically release lock and sleep on chan.
 // Reacquires lock when awakened.
 void
-sleep(void *chan, struct spinlock *lk)
+sleep(void* chan, struct spinlock* lk)
 {
-  struct proc *p = myproc();
-  
+  struct proc* p = myproc();
+
   // Must acquire p->lock in order to
   // change p->state and then call sched.
   // Once we hold p->lock, we can be
   // guaranteed that we won't miss any wakeup
   // (wakeup locks p->lock),
   // so it's okay to release lk.
-  if(lk != &p->lock){  //DOC: sleeplock0
+  if (lk != &p->lock) {  //DOC: sleeplock0
     acquire(&p->lock);  //DOC: sleeplock1
     release(lk);
   }
@@ -581,7 +625,7 @@ sleep(void *chan, struct spinlock *lk)
   p->chan = 0;
 
   // Reacquire original lock.
-  if(lk != &p->lock){
+  if (lk != &p->lock) {
     release(&p->lock);
     acquire(lk);
   }
@@ -590,13 +634,13 @@ sleep(void *chan, struct spinlock *lk)
 // Wake up all processes sleeping on chan.
 // Must be called without any p->lock.
 void
-wakeup(void *chan)
+wakeup(void* chan)
 {
-  struct proc *p;
+  struct proc* p;
 
-  for(p = proc; p < &proc[NPROC]; p++) {
+  for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if(p->state == SLEEPING && p->chan == chan) {
+    if (p->state == SLEEPING && p->chan == chan) {
       p->state = RUNNABLE;
     }
     release(&p->lock);
@@ -606,11 +650,11 @@ wakeup(void *chan)
 // Wake up p if it is sleeping in wait(); used by exit().
 // Caller must hold p->lock.
 static void
-wakeup1(struct proc *p)
+wakeup1(struct proc* p)
 {
-  if(!holding(&p->lock))
+  if (!holding(&p->lock))
     panic("wakeup1");
-  if(p->chan == p && p->state == SLEEPING) {
+  if (p->chan == p && p->state == SLEEPING) {
     p->state = RUNNABLE;
   }
 }
@@ -621,13 +665,13 @@ wakeup1(struct proc *p)
 int
 kill(int pid)
 {
-  struct proc *p;
+  struct proc* p;
 
-  for(p = proc; p < &proc[NPROC]; p++){
+  for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if(p->pid == pid){
+    if (p->pid == pid) {
       p->killed = 1;
-      if(p->state == SLEEPING){
+      if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
       }
@@ -643,13 +687,14 @@ kill(int pid)
 // depending on usr_dst.
 // Returns 0 on success, -1 on error.
 int
-either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
+either_copyout(int user_dst, uint64 dst, void* src, uint64 len)
 {
-  struct proc *p = myproc();
-  if(user_dst){
+  struct proc* p = myproc();
+  if (user_dst) {
     return copyout(p->pagetable, dst, src, len);
-  } else {
-    memmove((char *)dst, src, len);
+  }
+  else {
+    memmove((char*)dst, src, len);
     return 0;
   }
 }
@@ -658,12 +703,13 @@ either_copyout(int user_dst, uint64 dst, void *src, uint64 len)
 // depending on usr_src.
 // Returns 0 on success, -1 on error.
 int
-either_copyin(void *dst, int user_src, uint64 src, uint64 len)
+either_copyin(void* dst, int user_src, uint64 src, uint64 len)
 {
-  struct proc *p = myproc();
-  if(user_src){
+  struct proc* p = myproc();
+  if (user_src) {
     return copyin(p->pagetable, dst, src, len);
-  } else {
+  }
+  else {
     memmove(dst, (char*)src, len);
     return 0;
   }
@@ -675,25 +721,42 @@ either_copyin(void *dst, int user_src, uint64 src, uint64 len)
 void
 procdump(void)
 {
-  static char *states[] = {
-  [UNUSED]    "unused",
+  static char* states[] = {
+  [UNUSED] "unused",
   [SLEEPING]  "sleep ",
   [RUNNABLE]  "runble",
   [RUNNING]   "run   ",
   [ZOMBIE]    "zombie"
   };
-  struct proc *p;
-  char *state;
+  struct proc* p;
+  char* state;
 
   printf("\n");
-  for(p = proc; p < &proc[NPROC]; p++){
-    if(p->state == UNUSED)
+  for (p = proc; p < &proc[NPROC]; p++) {
+    if (p->state == UNUSED)
       continue;
-    if(p->state >= 0 && p->state < NELEM(states) && states[p->state])
+    if (p->state >= 0 && p->state < NELEM(states) && states[p->state])
       state = states[p->state];
     else
       state = "???";
     printf("%d %s %s", p->pid, state, p->name);
     printf("\n");
   }
+}
+
+// 递归释放一个内核页中的所有mapping,但是不释放其指向的物理页
+void kvm_free_kernelpgtbl(pagetable_t pagetable)
+{
+  for (int i = 0;i < 512;i++)
+  {
+    pte_t pte = pagetable[i];
+    uint64 child = PTE2PA(pte);
+    if ((pte & PTE_V) && ((pte & (PTE_R | PTE_W | PTE_X)) == 0)) // 如果不是叶子节点，递归释放下一级的资源
+    {
+      // 递归释放低一级页表及其资源
+      kvm_free_kernelpgtbl((pagetable_t)child);
+      pagetable[i] = 0;
+    }
+  }
+  kfree((void*)pagetable); // 释放当前级别页表所占用空间
 }

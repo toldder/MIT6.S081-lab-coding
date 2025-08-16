@@ -7,7 +7,7 @@
 #include "fs.h"
 
 /*
- * the kernel's page table.
+ * the kernel's page table.全局变量，共享的内核页表
  */
 pagetable_t kernel_pagetable;
 
@@ -15,36 +15,55 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+
+// 初始化内核页表映射
+void kvm_map_pagetable(pagetable_t pagetable)
+{
+  // 将内核需要的direct mapping添加到pagetable中
+
+  // uart registers
+  kvmmap(pagetable, UART0, UART0, PGSIZE, PTE_R | PTE_W);
+
+  // virtio mmio disk interface
+  kvmmap(pagetable, VIRTIO0 ,VIRTIO0, PGSIZE, PTE_R | PTE_W);
+
+  // 避免进程内核页表产生CLINT与程序内存映射冲突的问题，现在这块区域属于用户空间
+  // // CLINT
+  // kvmmap(pagetable, CLINT,CLINT, 0x10000, PTE_R | PTE_W);
+
+  // PLIC
+  kvmmap(pagetable, PLIC,PLIC, 0x400000, PTE_R | PTE_W);
+
+  // map kernel text executable and read-only.
+  kvmmap(pagetable, KERNBASE,KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
+
+  // map kernel data and the physical RAM we'll make use of.
+  kvmmap(pagetable, (uint64)etext,(uint64)etext, PHYSTOP - (uint64)etext, PTE_R | PTE_W);
+
+  // map the trampoline for trap entry/exit to
+  // the highest virtual address in the kernel.
+  kvmmap(pagetable, (uint64) trampoline,(uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+}
+
+pagetable_t kvminit_newpgtbl()
+{
+  pagetable_t pgtbl = (pagetable_t)kalloc();// 分配内存
+  memset(pgtbl, 0, PGSIZE);
+
+  // 进行相关映射
+  kvm_map_pagetable(pgtbl);
+  return pgtbl;
+}
+
 /*
  * create a direct-map page table for the kernel.
  */
 void
 kvminit()
 {
-  kernel_pagetable = (pagetable_t) kalloc();
-  memset(kernel_pagetable, 0, PGSIZE);
-
-  // uart registers
-  kvmmap(UART0, UART0, PGSIZE, PTE_R | PTE_W);
-
-  // virtio mmio disk interface
-  kvmmap(VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
-
-  // CLINT
-  kvmmap(CLINT, CLINT, 0x10000, PTE_R | PTE_W);
-
-  // PLIC
-  kvmmap(PLIC, PLIC, 0x400000, PTE_R | PTE_W);
-
-  // map kernel text executable and read-only.
-  kvmmap(KERNBASE, KERNBASE, (uint64)etext-KERNBASE, PTE_R | PTE_X);
-
-  // map kernel data and the physical RAM we'll make use of.
-  kvmmap((uint64)etext, (uint64)etext, PHYSTOP-(uint64)etext, PTE_R | PTE_W);
-
-  // map the trampoline for trap entry/exit to
-  // the highest virtual address in the kernel.
-  kvmmap(TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+  kernel_pagetable = kvminit_newpgtbl(); // 仍然需要有全局的内核页表，用于内核boot过程，以及无进程在运行时使用
+  // 在加载引导程序的时候，应当为全局内核页表映射CLINT区域
+  kvmmap(kernel_pagetable, CLINT, CLINT, 0x10000, PTE_R | PTE_W);
 }
 
 // Switch h/w page table register to the kernel's page table,
@@ -68,29 +87,31 @@ kvminithart()
 //   21..29 -- 9 bits of level-1 index.
 //   12..20 -- 9 bits of level-0 index.
 //    0..11 -- 12 bits of byte offset within the page.
-pte_t *
+// 返回level0的pte的地址值
+pte_t*
 walk(pagetable_t pagetable, uint64 va, int alloc)
 {
-  if(va >= MAXVA)
+  if(va >= MAXVA) // 是否超出处理器支持的空间
     panic("walk");
 
-  for(int level = 2; level > 0; level--) {
-    pte_t *pte = &pagetable[PX(level, va)];
+  for(int level = 2; level > 0; level--) { // 遍历不同层级的索引，返回最后一层0层的pte
+    pte_t *pte = &pagetable[PX(level, va)]; // PX提取对应级别的pte地址值
     if(*pte & PTE_V) {
       pagetable = (pagetable_t)PTE2PA(*pte);
     } else {
-      if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+      if(!alloc || (pagetable = (pde_t*)kalloc()) == 0) // 当建立映射的时候需要分配物理页
         return 0;
       memset(pagetable, 0, PGSIZE);
-      *pte = PA2PTE(pagetable) | PTE_V;
+      *pte = PA2PTE(pagetable) | PTE_V; // 进行映射，并设置有效位
     }
   }
-  return &pagetable[PX(0, va)];
+  return &pagetable[PX(0, va)]; // 返回0层的pte的值
 }
 
 // Look up a virtual address, return the physical address,
 // or 0 if not mapped.
 // Can only be used to look up user pages.
+// 将virtual address转换为pysical address(只是基地址)并检查是否有权限
 uint64
 walkaddr(pagetable_t pagetable, uint64 va)
 {
@@ -103,21 +124,22 @@ walkaddr(pagetable_t pagetable, uint64 va)
   pte = walk(pagetable, va, 0);
   if(pte == 0)
     return 0;
-  if((*pte & PTE_V) == 0)
+  if((*pte & PTE_V) == 0) // 检查valid标志位是否设置
     return 0;
-  if((*pte & PTE_U) == 0)
+  if((*pte & PTE_U) == 0) // 检查User标志位是否设置，即用户是否能够访问pte
     return 0;
-  pa = PTE2PA(*pte);
+  pa = PTE2PA(*pte); // 提取物理页号并转换为物理地址
   return pa;
 }
 
 // add a mapping to the kernel page table.
 // only used when booting.
 // does not flush TLB or enable paging.
+// 在内核页中进行va和pa之间的映射，没有刷新TLB
 void
-kvmmap(uint64 va, uint64 pa, uint64 sz, int perm)
+kvmmap(pagetable_t pagetable,uint64 va, uint64 pa, uint64 sz, int perm) // va表示virtual address,pa表示pysical address,sz表示size,perm表示权限
 {
-  if(mappages(kernel_pagetable, va, sz, pa, perm) != 0)
+  if(mappages(pagetable, va, sz, pa, perm) != 0)
     panic("kvmmap");
 }
 
@@ -125,23 +147,24 @@ kvmmap(uint64 va, uint64 pa, uint64 sz, int perm)
 // a physical address. only needed for
 // addresses on the stack.
 // assumes va is page aligned.
+// 将内核中的虚拟地址转换为物理地址
 uint64
-kvmpa(uint64 va)
+kvmpa(pagetable_t pagetable, uint64 va)
 {
-  uint64 off = va % PGSIZE;
+  uint64 off = va % PGSIZE; // 计算页内偏移
   pte_t *pte;
   uint64 pa;
   
-  pte = walk(kernel_pagetable, va, 0);
+  pte = walk(pagetable, va, 0);
   if(pte == 0)
     panic("kvmpa");
   if((*pte & PTE_V) == 0)
     panic("kvmpa");
   pa = PTE2PA(*pte);
-  return pa+off;
+  return pa+off; // 返回对应的物理地址
 }
 
-// Create PTEs for virtual addresses starting at va that refer to
+// Create PTEs for virtual addresses starting  va that refer to
 // physical addresses starting at pa. va and size might not
 // be page-aligned. Returns 0 on success, -1 if walk() couldn't
 // allocate a needed page-table page.
@@ -151,17 +174,17 @@ mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, int perm)
   uint64 a, last;
   pte_t *pte;
 
-  a = PGROUNDDOWN(va);
-  last = PGROUNDDOWN(va + size - 1);
+  a = PGROUNDDOWN(va); // 得到页面对齐的最上方地址
+  last = PGROUNDDOWN(va + size - 1); // 将虚拟地址向下取整，得到页面对齐的最下方地址
   for(;;){
-    if((pte = walk(pagetable, a, 1)) == 0)
+    if((pte = walk(pagetable, a, 1)) == 0) // 不能进行映射
       return -1;
     if(*pte & PTE_V)
       panic("remap");
-    *pte = PA2PTE(pa) | perm | PTE_V;
+    *pte = PA2PTE(pa) | perm | PTE_V; // 赋值pte中的内容
     if(a == last)
       break;
-    a += PGSIZE;
+    a += PGSIZE; // 进行下一个页表的映射
     pa += PGSIZE;
   }
   return 0;
@@ -176,7 +199,7 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
   uint64 a;
   pte_t *pte;
 
-  if((va % PGSIZE) != 0)
+  if((va % PGSIZE) != 0) // 检查虚拟地址是否进行页对齐
     panic("uvmunmap: not aligned");
 
   for(a = va; a < va + npages*PGSIZE; a += PGSIZE){
@@ -184,11 +207,11 @@ uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
       panic("uvmunmap: walk");
     if((*pte & PTE_V) == 0)
       panic("uvmunmap: not mapped");
-    if(PTE_FLAGS(*pte) == PTE_V)
+    if(PTE_FLAGS(*pte) == PTE_V) // 确保是叶子映射，即最后一层页表
       panic("uvmunmap: not a leaf");
     if(do_free){
-      uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
+      uint64 pa = PTE2PA(*pte); 
+      kfree((void*)pa); // 释放物理内存
     }
     *pte = 0;
   }
@@ -379,23 +402,24 @@ copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 int
 copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 {
-  uint64 n, va0, pa0;
+  return copyin_new(pagetable, dst, srcva, len);
+  // uint64 n, va0, pa0;
 
-  while(len > 0){
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (srcva - va0);
-    if(n > len)
-      n = len;
-    memmove(dst, (void *)(pa0 + (srcva - va0)), n);
+  // while(len > 0){
+  //   va0 = PGROUNDDOWN(srcva);
+  //   pa0 = walkaddr(pagetable, va0);
+  //   if(pa0 == 0)
+  //     return -1;
+  //   n = PGSIZE - (srcva - va0);
+  //   if(n > len)
+  //     n = len;
+  //   memmove(dst, (void *)(pa0 + (srcva - va0)), n);
 
-    len -= n;
-    dst += n;
-    srcva = va0 + PGSIZE;
-  }
-  return 0;
+  //   len -= n;
+  //   dst += n;
+  //   srcva = va0 + PGSIZE;
+  // }
+  // return 0;
 }
 
 // Copy a null-terminated string from user to kernel.
@@ -405,38 +429,150 @@ copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len)
 int
 copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 {
-  uint64 n, va0, pa0;
-  int got_null = 0;
+  return copyin_new(pagetable, dst, srcva, max);
+  // uint64 n, va0, pa0;
+  // int got_null = 0;
 
-  while(got_null == 0 && max > 0){
-    va0 = PGROUNDDOWN(srcva);
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0)
-      return -1;
-    n = PGSIZE - (srcva - va0);
-    if(n > max)
-      n = max;
+  // while(got_null == 0 && max > 0){
+  //   va0 = PGROUNDDOWN(srcva);
+  //   pa0 = walkaddr(pagetable, va0);
+  //   if(pa0 == 0)
+  //     return -1;
+  //   n = PGSIZE - (srcva - va0);
+  //   if(n > max)
+  //     n = max;
 
-    char *p = (char *) (pa0 + (srcva - va0));
-    while(n > 0){
-      if(*p == '\0'){
-        *dst = '\0';
-        got_null = 1;
-        break;
-      } else {
-        *dst = *p;
-      }
-      --n;
-      --max;
-      p++;
-      dst++;
+  //   char *p = (char *) (pa0 + (srcva - va0));
+  //   while(n > 0){
+  //     if(*p == '\0'){
+  //       *dst = '\0';
+  //       got_null = 1;
+  //       break;
+  //     } else {
+  //       *dst = *p;
+  //     }
+  //     --n;
+  //     --max;
+  //     p++;
+  //     dst++;
+  //   }
+
+  //   srcva = va0 + PGSIZE;
+  // }
+  // if(got_null){
+  //   return 0;
+  // } else {
+  //   return -1;
+  // }
+}
+
+// 将src页表中的一部分页映射关系拷贝到dst页表中
+// 只拷贝页表项，不拷贝实际的物理页内存
+// 成功返回0，失败返回-1
+int
+kvmcopymappings(pagetable_t src, pagetable_t dst, uint64 start, uint64 sz)
+{
+  pte_t* pte;
+  uint64 pa, i;
+  uint flags;
+
+  // PGROUNDUP:prevent re-mapping already mapped pages(eg.when doing growproc)
+  for (i = PGROUNDUP(start);i < start + sz;i += PGSIZE)
+  {
+    if ((pte = walk(src, i, 0)) == 0)
+      panic("kvmcopymappings:pte should exist");
+    if ((*pte & PTE_V) == 0)
+      panic("kvmcopymappings:page not present");
+    pa = PTE2PA(*pte);
+    // '&~PTE_U'表示将该页的权限设置为非用户页
+    // 必须设置该权限，RISC-V中内核是无法直接访问用户页的
+    flags = PTE_FLAGS(*pte) & ~PTE_U;
+    if (mappages(dst, i, PGSIZE, pa, flags) != 0)
+    {
+      goto err;
     }
-
-    srcva = va0 + PGSIZE;
   }
-  if(got_null){
     return 0;
-  } else {
+  err:
+    uvmunmap(dst, PGROUNDUP(start), (i - PGROUNDUP(start)) / PGSIZE, 0);
     return -1;
+
+  
+}
+//与uvmdealloc功能类似，将程序内存从oldsz缩减到newsz.但区别在于不释放实际内存
+// 用于内核页表内程序内存映射与用户页表程序内存映射之间的同步
+uint64 kvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
+{
+  if (newsz >= oldsz) return oldsz;
+  if (PGROUNDUP(newsz) < PGROUNDUP(oldsz))
+  {
+    int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz));
+    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 0);
+  }
+  return newsz;
+}
+
+void myPrint(pagetable_t pagetable, int depth)
+{
+  for (int i = 0;i < 512;++i)
+  {
+    pte_t pte = pagetable[i]; // 获得对应Pte;
+    if (pte & PTE_V)
+    {
+      // 如果有效
+      printf("..");
+      for (int j = 0;j < depth;++j)
+        printf(" ..");
+      printf("%d: pte %p pa %p\n", i, pte, PTE2PA(pte));
+      // 如果是非叶子节点，则需要继续递归
+      if ((pte & (PTE_R | PTE_W | PTE_X)) == 0)
+      {
+        uint64 child = PTE2PA(pte);
+        myPrint((pagetable_t)child, depth + 1);
+      }
+    }
   }
 }
+
+void vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  myPrint(pagetable, 0);
+  return;
+}
+
+
+/**
+ *  为什么这种方法不行呢*/
+ /**
+  * 自己写的
+  */
+ /*
+void myPrint(pagetable_t pagetable, int start)
+{
+  // 不是从start开始，每个页表都有512个pte条目
+  for (int i = start; i < 512; i++) {
+    pte_t pte = pagetable[i];
+    printf("..%d: pte %p pa %p\n", start, pte, PTE2PA(pte)); // 递归的深度
+    if ((pte & PTE_V) && (pte & (PTE_R | PTE_W | PTE_X)) == 0) { // 不是叶子节点
+      // this PTE points to a lower-level page table.
+      uint64 child = PTE2PA(pte);
+      printf(".. "); // 进行递归
+      myPrint((pagetable_t)child,i);
+    }
+    else if (pte & PTE_V) {
+      return; // 叶子节点，返回
+    }
+  }
+  // kfree((void*)pagetable);
+  return;
+}
+
+void
+vmprint(pagetable_t pagetable)
+{
+  printf("page table %p\n", pagetable);
+  myPrint(pagetable, 0);
+  return;
+}
+  */
