@@ -23,10 +23,20 @@ struct {
   struct run *freelist;
 } kmem;
 
+#define PA2PGREF_ID(p) (((p)-KERNBASE)/PGSIZE)
+#define PGREF_MAX_ENTRIES PA2PGREF_ID(PHYSTOP)
+
+struct spinlock pgreflock; //用于pageref数组的锁，防止竞态条件引起内存泄漏
+int pageref[PGREF_MAX_ENTRIES];
+
+// 通过物理地址获得引用计数
+#define PA2PGREF(p) pageref[PA2PGREF_ID((uint64)(p))]
+
 void
 kinit()
 {
   initlock(&kmem.lock, "kmem");
+  initlock(&pgreflock, "pgref"); //初始化锁
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -51,15 +61,26 @@ kfree(void *pa)
   if(((uint64)pa % PGSIZE) != 0 || (char*)pa < end || (uint64)pa >= PHYSTOP)
     panic("kfree");
 
-  // Fill with junk to catch dangling refs.
-  memset(pa, 1, PGSIZE);
+  acquire(&pgreflock);
+  if (--PA2PGREF(pa) <= 0) {
+    //当页面的引用计数小于等于0的时候，释放页面
+    memset(pa, 1, PGSIZE);
+    r = (struct run*)pa;
+    acquire(&kmem.lock);
+    r->next = kmem.freelist;
+    kmem.freelist = r;
+    release(&kmem.lock);
+  }
+  release(&pgreflock);
+  // // Fill with junk to catch dangling refs.
+  // memset(pa, 1, PGSIZE);
 
-  r = (struct run*)pa;
+  // r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  // acquire(&kmem.lock);
+  // r->next = kmem.freelist;
+  // kmem.freelist = r;
+  // release(&kmem.lock);
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -76,7 +97,39 @@ kalloc(void)
     kmem.freelist = r->next;
   release(&kmem.lock);
 
-  if(r)
+  if (r)
+  {
     memset((char*)r, 5, PGSIZE); // fill with junk
+    PA2PGREF(r) = 1;
+  }
   return (void*)r;
+}
+
+void* kcopy_n_deref(void* pa)
+{
+  acquire(&pgreflock);
+  if(PA2PGREF(pa)<=1){
+    // 只有一个引用，无需复制
+    release(&pgreflock);
+    return pa;
+  }
+  //分配新的内存页，并复制旧页中的数据到新页
+  uint64 newpa = (uint64)kalloc();
+  if (newpa == 0) {
+    release(&pgreflock);
+    return 0;
+  }
+  memmove((void*)newpa, (void*)pa, PGSIZE);
+
+  // 旧页的引用减1
+  PA2PGREF(pa)--;
+  release(&pgreflock);
+  return (void*)newpa;
+}
+
+// 为pa的引用计数加1
+void krefpage(void* pa) {
+  acquire(&pgreflock);
+  PA2PGREF(pa)++;
+  release(&pgreflock);
 }
