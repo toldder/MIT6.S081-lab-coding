@@ -20,7 +20,7 @@ struct context {
 
 // Per-CPU state.
 struct cpu {
-  struct proc *proc;          // The process running on this cpu, or null.
+  struct proc* proc;          // The process running on this cpu, or null.
   struct context context;     // swtch() here to enter scheduler().
   int noff;                   // Depth of push_off() nesting.
   int intena;                 // Were interrupts enabled before push_off()?
@@ -88,8 +88,8 @@ struct proc {
 
   // p->lock must be held when using these:
   enum procstate state;        // Process state
-  struct proc *parent;         // Parent process
-  void *chan;                  // If non-zero, sleeping on chan
+  struct proc* parent;         // Parent process
+  void* chan;                  // If non-zero, sleeping on chan
   int killed;                  // If non-zero, have been killed
   int xstate;                  // Exit status to be returned to parent's wait
   int pid;                     // Process ID
@@ -98,9 +98,15 @@ struct proc {
   uint64 kstack;               // Virtual address of kernel stack
   uint64 sz;                   // Size of process memory (bytes)
   pagetable_t pagetable;       // User page table
-  struct trapframe *trapframe; // data page for trampoline.S
+  struct trapframe* trapframe; // data page for trampoline.S
   struct context context;      // swtch() here to run process
-  struct file *ofile[NOFILE];  // Open files
-  struct inode *cwd;           // Current directory
+  struct file* ofile[NOFILE];  // Open files
+  struct inode* cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  int alarm_interval;// 时钟周期，0为禁用
+  void (*alarm_handler)(); //时钟回调处理函数
+  int alarm_ticks; //下一次时钟响起前还剩下的ticks数
+  struct trapframe* alarm_trapframe; //时钟中断时刻的trapframe,用于中断处理完后恢复原程序的正常执行
+  int alarm_goingoff; //是否已经有一个时钟回调正在执行且还未返回(防止在alarm_handler中途闹钟到期再次调用alar_handler,导致alarm_trapframe被覆盖)
 };
